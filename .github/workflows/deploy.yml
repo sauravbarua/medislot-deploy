@@ -1,0 +1,83 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_tag:
+        description: API image tag (latest, or sha-<7 characters> to pin or roll back)
+        default: latest
+        required: true
+      web_tag:
+        description: Web image tag (latest, or sha-<7 characters> to pin or roll back)
+        default: latest
+        required: true
+
+permissions:
+  contents: read
+
+# Two deployments at once would fight over the same containers.
+concurrency:
+  group: deploy
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      API_TAG: ${{ inputs.api_tag }}
+      WEB_TAG: ${{ inputs.web_tag }}
+    steps:
+      - name: Check the tags
+        run: |
+          for tag in "$API_TAG" "$WEB_TAG"; do
+            [[ "$tag" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || { echo "Invalid image tag"; exit 1; }
+          done
+
+      - name: Prepare SSH
+        env:
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Update the containers on the VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        run: |
+          ssh -o BatchMode=yes "$VPS_USER@$VPS_HOST" bash -s -- "$API_TAG" "$WEB_TAG" <<'REMOTE'
+          set -euo pipefail
+          api_tag="$1"
+          web_tag="$2"
+          cd /opt/medislot
+          git pull --ff-only
+          for pair in "API_TAG=$api_tag" "WEB_TAG=$web_tag"; do
+            key="${pair%%=*}"
+            if grep -q "^${key}=" .env; then
+              sed -i "s|^${key}=.*|${pair}|" .env
+            else
+              echo "$pair" >> .env
+            fi
+          done
+          docker compose config -q
+          docker compose pull
+          docker compose up -d --remove-orphans
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4000/api/v1/health > /dev/null \
+              && curl -fsS -o /dev/null http://127.0.0.1:3000/; then
+              docker compose ps
+              docker image prune -f
+              exit 0
+            fi
+            sleep 4
+          done
+          docker compose ps
+          echo "The services did not become healthy in time"
+          exit 1
+          REMOTE
+
+      - name: Check the public site
+        run: curl -fsS --retry 5 --retry-delay 3 https://medislot.duckdns.org/api/v1/health
