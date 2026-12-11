@@ -18,3 +18,10 @@ jobs:
         run: |
           cp .env.example .env
           docker compose config -q
+      - name: Every variable is documented in both READMEs
+        run: |
+          for name in $(grep -oE '^[A-Z_]+' .env.example); do
+            for file in README.md README.en.md; do
+              grep -q "\`$name\`" "$file" || { echo "$name is missing from $file"; exit 1; }
+            done
+          done
